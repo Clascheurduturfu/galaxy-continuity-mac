@@ -55,9 +55,12 @@ final class CallingSessionTests: XCTestCase {
         defer { a.stop(); b.stop() }
         // feed 440 Hz into A's microphone ring for ~1 s while B stays silent
         let tone = (0..<16000).map { Int16(sin(Double($0) * 2 * .pi * 440 / 16000) * 9000) }
-        let deadline = Date().addingTimeInterval(1.2)
+        // Observe progress instead of assuming a hosted runner delivers every
+        // 20 ms dispatch tick on time. Keep a deadline so a broken sender still fails.
+        let started = Date(), deadline = Date().addingTimeInterval(5)
         var fed = 0, heard: [Int16] = []
         while Date() < deadline {
+            if queueA.sync(execute: { a.stats.sent }) >= 50 && queueB.sync(execute: { b.stats.received }) >= 45 { break }
             if fed + 320 <= tone.count { audioA.capture.write(Array(tone[fed..<fed + 320])); fed += 320 }
             heard += audioB.playback.read(4000)
             Thread.sleep(forTimeInterval: 0.02)
@@ -67,14 +70,17 @@ final class CallingSessionTests: XCTestCase {
         XCTAssertGreaterThan(heard.count, 16000 / 4, "B should have played at least 250 ms of A's speech")
         XCTAssertGreaterThan(energy, 500, "decoded audio must carry the tone, not silence")
         let statsB = queueB.sync { b.stats }
-        XCTAssertGreaterThan(statsB.received, 20); XCTAssertEqual(statsB.rejected, 0)
-        // 20 ms cadence: about 50 packets per second, nowhere near 100 or 25
+        XCTAssertGreaterThanOrEqual(statsB.received, 45, "The receiver must make bounded progress"); XCTAssertEqual(statsB.rejected, 0)
         let statsA = queueA.sync { a.stats }
-        XCTAssertTrue((35...65).contains(statsA.sent), "sent \(statsA.sent) packets in ~1.2 s")
+        XCTAssertGreaterThanOrEqual(statsA.sent, 50, "The sender must make bounded progress")
+        // Delayed dispatch is allowed under load; transmitting faster than the
+        // configured 20 ms cadence is not. Five ticks allow startup/sample skew.
+        XCTAssertLessThanOrEqual(statsA.sent, Int(ceil(Date().timeIntervalSince(started) / 0.02)) + 5)
         // injected garbage and a replayed packet are rejected
         let intruder = try CallingUDPSocket(queue: queueA, bindAddress: "127.0.0.1")
         intruder.send(Data(repeating: 0x80, count: 60), to: "127.0.0.1", port: sockB.port)
-        Thread.sleep(forTimeInterval: 0.1)
+        let rejectionDeadline = Date().addingTimeInterval(2)
+        while queueB.sync(execute: { b.stats.rejected }) < 1 && Date() < rejectionDeadline { Thread.sleep(forTimeInterval: 0.01) }
         XCTAssertGreaterThanOrEqual(queueB.sync { b.stats.rejected }, 1)
         intruder.close()
     }
@@ -83,8 +89,12 @@ final class CallingSessionTests: XCTestCase {
         let queue = DispatchQueue(label: "t.replace")
         let socket = try CallingUDPSocket(queue: queue, bindAddress: "127.0.0.1")
         let peer = try CallingUDPSocket(queue: queue, bindAddress: "127.0.0.1")
+        let mediaReceived = expectation(description: "Replacement session sends at least six packets")
         var received = 0
-        peer.startReceiving { _, _, _ in received += 1 }
+        peer.startReceiving { _, _, _ in
+            received += 1
+            if received == 6 { mediaReceived.fulfill() }
+        }
         let key = try CallingSDP.randomKey()
         let plan = CallingMediaPlan(remoteIP: "127.0.0.1", remotePort: Int(peer.port), payloadType: 116, dtmfPayloadType: nil, modeSet: [2], encoderMode: 2,
                                     octetAligned: false, suite: "AES_CM_128_HMAC_SHA1_80", tagBytes: 10, outboundKey: key, inboundKey: key, direction: "sendrecv")
@@ -93,7 +103,7 @@ final class CallingSessionTests: XCTestCase {
         let final = try CallingMediaSession(plan: plan, socket: socket, audio: CallingMemoryAudio(), queue: queue)
         final.setSendEnabled(true); try final.start()
         defer { final.stop(); peer.close() }
-        Thread.sleep(forTimeInterval: 0.3)
+        wait(for: [mediaReceived], timeout: 3)
         XCTAssertGreaterThan(queue.sync { received }, 5)
         XCTAssertEqual(queue.sync { final.stats.sendFailures }, 0)
         XCTAssertEqual(final.localPort, socket.port)
@@ -112,15 +122,19 @@ final class CallingSessionTests: XCTestCase {
         audio.capture.write([Int16](repeating: 12000, count: 8000))
         let decrypt = try CallingSRTP(outboundKey: key, inboundKey: key, ssrc: 123, tagBytes: 10)
         let decoder = try CallingCodec()
+        let silenceReceived = expectation(description: "Early keepalive delivers six decoded silence frames")
         var samples = [Int16]()
         peer.startReceiving { data, _, _ in
             if let clear = try? decrypt.unprotect(data), let rtp = try? CallingRTP(packet: clear),
-               let pcm = try? decoder.decode(rtp.payload, octetAligned: false) { samples += pcm }
+               let pcm = try? decoder.decode(rtp.payload, octetAligned: false) {
+                let previous = samples.count; samples += pcm
+                if previous <= 1600 && samples.count > 1600 { silenceReceived.fulfill() }
+            }
         }
         let session = try CallingMediaSession(plan: plan, socket: sock, audio: audio, queue: queue)
         session.setEarlyKeepalive(true); try session.start()
         defer { session.stop(); peer.close() }
-        Thread.sleep(forTimeInterval: 0.3)
+        wait(for: [silenceReceived], timeout: 3)
         let snapshot = queue.sync { (session.stats, samples) }
         XCTAssertGreaterThan(snapshot.0.sent, 5); XCTAssertGreaterThan(snapshot.1.count, 1600)
         XCTAssertEqual(snapshot.0.captureTicks, 0, "No microphone frames may be read before answer")

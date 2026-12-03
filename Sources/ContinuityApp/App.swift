@@ -44,6 +44,8 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     }
 }
 
+enum HotspotInformationQueryState { case checking, unanswered }
+
 @MainActor final class LabModel: ObservableObject {
     @Published var devices: [ContinuityDevice] = []
     @Published var nearbyPeers: [NearbyPeer] = []
@@ -53,6 +55,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     @Published var hasNativeSignIn = false
     @Published var accountEmail = ""
     private var started = false
+    private var bluetoothDiagnostic: BluetoothDiscovery?
     @Published var profile: ContinuityProfile?
     @Published var pending: Data?
     @Published var code = ""
@@ -114,9 +117,121 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     private var lanTimer: Timer?
     private var pathMonitor: NWPathMonitor?
     private var wakeObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var terminationObserver: NSObjectProtocol?
+    private var clockObserver: NSObjectProtocol?
     var lastChange = NSPasteboard.general.changeCount
     var joiningHotspot = false
     var hotspotJoiner = HotspotJoiner()
+    /// On-demand hotspot answers: cached 20 s, invalidated on wake/disconnect.
+    let hotspotCenter = HotspotCenter()
+    /// Devices that answered "no hotspot" are excluded from new queries.
+    let hotspotCapability = HotspotCapabilityMemory()
+    let wifiMenu = WiFiMenuHotspot()
+    let batteryPublisher = GalaxyBatteryPublisher()
+    private var batteryPublishingSuspended = false
+    @Published var batteryWidgetEnabled = UserDefaults.standard.object(forKey: "battery.widget.enabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(batteryWidgetEnabled, forKey: "battery.widget.enabled")
+            synchronizeBatteryWidget()
+            if batteryWidgetEnabled { refreshHotspotInformation() }
+        }
+    }
+    func synchronizeBatteryWidget() {
+        guard #available(macOS 14.0, *) else { batteryPublisher.clear(); return }
+        guard batteryWidgetEnabled, !batteryPublishingSuspended, !AppVersion.isRenderingDemo, !AppVersion.isWindowSelfTest else { batteryPublisher.clear(); return }
+        let samples = (profile?.peers ?? []).compactMap { peer -> GalaxyBatterySample? in
+            guard let link = clipboardSession(for: peer.address), let address = link.peerAddress,
+                  let snapshot = hotspotCenter.informationSnapshot(address: address), let percent = snapshot.value.batteryPercent else { return nil }
+            return GalaxyBatterySample(address: address, name: peer.name, percent: percent, receivedAt: snapshot.receivedAt, deviceType: peer.deviceType)
+        }
+        batteryPublisher.synchronize(samples)
+    }
+    var batteryWidgetStatus: String {
+        guard #available(macOS 14.0, *) else { return "Apple's Batteries widget requires macOS 14 or later." }
+        if let error = batteryPublisher.lastError { return error }
+        if !batteryWidgetEnabled { return "Galaxy battery sharing with macOS is off." }
+        if !batteryPublisher.available { return "The macOS accessory-battery interface is unavailable on this system." }
+        if batteryPublisher.publishedCount == 0 { return "Waiting for a connected Galaxy to report its battery." }
+        return "Sharing \(batteryPublisher.publishedCount) Galaxy battery reading(s) with macOS."
+    }
+    @Published private(set) var hotspotInformationStates: [String: HotspotInformationQueryState] = [:]
+    private var statusQueries: [String: Task<Void, Never>] = [:]
+    private var statusQueryIDs: [String: UUID] = [:]
+    private var hotspotLinkedAddresses = Set<String>()
+    private var statusRetryAfter: [String: Date] = [:]
+    func refreshHotspotInformation() {
+        for link in clipboardSessions { refreshHotspotInformation(link) }
+    }
+    private func refreshHotspotInformation(_ link: ClipboardSession) {
+        guard let address = link.peerAddress, statusQueries[address] == nil,
+              hotspotCenter.information(address: address) == nil,
+              statusRetryAfter[address, default: .distantPast] <= Date() else { return }
+        statusRetryAfter[address] = Date().addingTimeInterval(300)
+        let id = UUID(); statusQueryIDs[address] = id
+        hotspotInformationStates[address] = .checking
+        statusQueries[address] = Task { [weak self, weak link] in
+            guard let self else { return }
+            defer {
+                if self.statusQueryIDs[address] == id {
+                    if case .checking? = self.hotspotInformationStates[address] {
+                        self.hotspotInformationStates[address] = nil
+                    }
+                    self.statusQueries[address] = nil
+                    self.statusQueryIDs[address] = nil
+                    let currentLink = self.clipboardSession(for: address)
+                    if currentLink !== link {
+                        self.statusRetryAfter[address] = nil
+                        if let currentLink { self.refreshHotspotInformation(currentLink) }
+                    }
+                }
+            }
+            guard let link else { return }
+            do {
+                let info = try await link.requestHotspotInformation()
+                guard self.statusQueryIDs[address] == id, self.clipboardSession(for: address) === link else { return }
+                self.hotspotCenter.storeInformation(address: address, value: info)
+                self.synchronizeBatteryWidget()
+                self.hotspotInformationStates[address] = nil
+                self.trace("Samsung status received: battery=\(info.batteryPercent.map(String.init) ?? "unknown")%.")
+                self.objectWillChange.send()
+            } catch {
+                if !Task.isCancelled, self.statusQueryIDs[address] == id,
+                   self.clipboardSession(for: address) === link {
+                    self.hotspotInformationStates[address] = .unanswered
+                    self.trace("The device did not answer the non-activating hotspot status query; retry is delayed.")
+                }
+            }
+        }
+    }
+    func retryHotspotInformation(for address: String) {
+        hotspotInformationStates[address] = nil
+        statusQueryIDs[address] = nil
+        statusQueries.removeValue(forKey: address)?.cancel()
+        statusRetryAfter[address] = nil
+        hotspotCapability.markAvailable(address)
+        hotspotCenter.invalidate(address: address)
+        synchronizeBatteryWidget()
+        if let link = clipboardSession(for: address) { refreshHotspotInformation(link) }
+    }
+    var homePeer: ContinuityProfile.Peer? {
+        guard let peers = profile?.peers else { return nil }
+        return GalaxyPeerPreference.home(peers: peers, connected: clipboardSessions.compactMap(\.peerAddress), nearby: nearbyPeers.filter(\.nearby).map(\.address), selected: selectedTarget)
+    }
+    var homeConnected: Bool { homePeer.flatMap { clipboardSession(for: $0.address) } != nil }
+    func batteryPercent(for address: String) -> Int? {
+        hotspotCenter.information(address: address)?.batteryPercent
+            ?? clipboardSession(for: address)?.peerAddress.flatMap { hotspotCenter.information(address: $0)?.batteryPercent }
+    }
+    var connectedPeers: [ContinuityProfile.Peer] {
+        (profile?.peers ?? []).filter { clipboardSession(for: $0.address) != nil }.sorted {
+            let leftPrimary = $0.address == homePeer?.address, rightPrimary = $1.address == homePeer?.address
+            if leftPrimary != rightPrimary { return leftPrimary }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+    var activePeer: ContinuityProfile.Peer? { connectedPeers.first }
+
     let discovery = ContinuityDiscovery()
     private static let backoffSchedule = [2, 5, 10, 20, 45, 60]
 
@@ -138,7 +253,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     var visualState: ConnectionVisualState {
         guard profile != nil else { return .signedOut }
         if userPaused { return .paused }
-        if connected { return .connected(targetDisplayName) }
+        if hasClipboardLinks { return .connected(activePeer?.name ?? "Galaxy devices") }
         if busy { return .connecting(targetDisplayName) }
         if reconnectSecondsRemaining > 0 {
             return .reconnecting(attempt: max(1, reconnectAttempt), secondsRemaining: reconnectSecondsRemaining)
@@ -163,6 +278,21 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     func start() {
         guard !started else { return }; started = true
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        let arguments = CommandLine.arguments
+        if let index = arguments.firstIndex(of: "--ble-capture"), index + 1 < arguments.count {
+            // Explicit diagnostic mode: a bounded passive snapshot, separate from normal logging.
+            let capture = BluetoothDiscovery(); bluetoothDiagnostic = capture
+            let output = URL(fileURLWithPath: arguments[index + 1])
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                capture.stop()
+                if let data = try? JSONSerialization.data(withJSONObject: Array(capture.samsungFrames.prefix(128))) {
+                    try? data.write(to: output, options: .atomic)
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
+                }
+                self?.bluetoothDiagnostic = nil
+            }
+        }
         hotspotJoiner.progress = { [weak self] in self?.note($0) }
         discovery.changed = { [weak self] devices in
             guard let self else { return }; self.devices = devices
@@ -190,8 +320,32 @@ enum SidebarSection: String, CaseIterable, Identifiable {
             link.trace = { [weak self] in self?.trace($0) }
             self.receiveClipboard(from: link, name: name)
         }
-        nearbyClipboard.changed = { [weak self] in self?.updateNearbyConnections() }
+        nearbyClipboard.changed = { [weak self] in self?.updateNearbyConnections(); self?.refreshHotspotInformation() }
         nearbyClipboard.status = { [weak self] in self?.trace($0) }
+        wifiMenu.center = hotspotCenter
+        wifiMenu.capability = hotspotCapability
+        wifiMenu.note = { [weak self] in self?.note($0) }
+        wifiMenu.requestReconnect = { [weak self] in self?.triggerSmartConnect(reason: "Wi-Fi menu hotspot request") }
+        wifiMenu.liveSession = { [weak self] in
+            guard let self else { return nil }
+            let peers = (self.profile?.peers ?? []).sorted { ($0.deviceType == "phone" ? 0 : 1) < ($1.deviceType == "phone" ? 0 : 1) }
+            for peer in peers where !self.hotspotCapability.unavailable(peer.address) {
+                if let session = self.clipboardSession(for: peer.address) {
+                    // Availability is checked by the publisher. The lookup must also
+                    // work with an expired cache so menu opening can refresh it.
+                    return (session, peer.address, peer.name)
+                }
+            }
+            return nil
+        }
+        wifiMenu.start()
+        PhoneAppBridge.shared.deviceNameProvider = { [weak self] in
+            self?.homePeer?.name ?? self?.activePeer?.name ?? self?.targetDisplayName ?? "Galaxy Phone"
+        }
+        PhoneAppBridge.shared.note = { [weak self] in self?.note($0) }
+        PhoneAppBridge.shared.start()
+        CallingController.shared.contactNameLookup = { ContactsStore.shared.name(forPhoneNumber: $0) }
+        ContactsStore.shared.refreshIfAuthorized()
         installSystemObservers()
 
         let args = CommandLine.arguments
@@ -236,6 +390,18 @@ enum SidebarSection: String, CaseIterable, Identifiable {
                 connectBluetooth()
             }
         }
+        batteryPublisher.changed = { [weak self] in
+            guard let self else { return }
+            self.objectWillChange.send()
+            self.trace("macOS battery entries=\(self.batteryPublisher.publishedCount).")
+            if let error = self.batteryPublisher.lastError { self.trace(error) }
+        }
+        batteryPublisher.expired = { [weak self] addresses in
+            guard let self, self.batteryWidgetEnabled, !self.batteryPublishingSuspended else { return }
+            for address in addresses {
+                if let link = self.clipboardSession(for: address) { self.refreshHotspotInformation(link) }
+            }
+        }
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.automaticClipboard, self.hasClipboardLinks, self.lastChange != NSPasteboard.general.changeCount else { return }
@@ -259,6 +425,28 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     }
 
     private func installSystemObservers() {
+        if clockObserver == nil {
+            clockObserver = NotificationCenter.default.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.statusQueryIDs.removeAll()
+                    for task in self.statusQueries.values { task.cancel() }; self.statusQueries.removeAll()
+                    self.statusRetryAfter.removeAll(); self.hotspotInformationStates.removeAll()
+                    self.hotspotCenter.invalidate(); self.batteryPublisher.clear()
+                    if !self.batteryPublishingSuspended { self.refreshHotspotInformation() }
+                }
+            }
+        }
+        if sleepObserver == nil {
+            sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.batteryPublishingSuspended = true; self?.batteryPublisher.clear() }
+            }
+        }
+        if terminationObserver == nil {
+            terminationObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.batteryPublishingSuspended = true; self?.batteryPublisher.clear() }
+            }
+        }
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didWakeNotification,
@@ -268,21 +456,46 @@ enum SidebarSection: String, CaseIterable, Identifiable {
                 Task { @MainActor in
                     guard let self else { return }
                     self.trace("Mac woke from sleep; refreshing Galaxy continuity links.")
+                    self.hotspotInformationStates.removeAll()
+                    self.statusQueryIDs.removeAll()
+                    for task in self.statusQueries.values { task.cancel() }; self.statusQueries.removeAll()
+                    self.statusRetryAfter.removeAll()
+                    self.wifiMenu.invalidateCache()
+                    self.batteryPublisher.clear()
+                    self.batteryPublishingSuspended = false
+                    self.refreshHotspotInformation()
                     self.reconnectAttempt = 0
                     self.lanPresence?.connectPCs()
                     if self.autoConnect, !self.userPaused, !self.connected, !self.busy {
                         self.scheduleReconnect(immediate: true)
                     }
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    CallingController.shared.recoverAfterSystemEvent(.wake)
                 }
             }
         }
         if pathMonitor == nil {
             let monitor = NWPathMonitor()
             monitor.pathUpdateHandler = { [weak self] path in
-                guard path.status == .satisfied else { return }
+                let signature: String
+                if path.status == .satisfied {
+                    signature = path.availableInterfaces
+                        .map { "\($0.name):\($0.type)" }
+                        .sorted()
+                        .joined(separator: ",")
+                } else {
+                    signature = ""
+                }
                 Task { @MainActor in
                     guard let self else { return }
-                    self.lanPresence?.connectPCs()
+                    if path.status == .satisfied {
+                        self.lanPresence?.connectPCs()
+                        if !signature.isEmpty {
+                            CallingController.shared.recoverAfterSystemEvent(.networkReady(signature: signature))
+                        }
+                    } else {
+                        CallingController.shared.recoverAfterSystemEvent(.networkUnavailable)
+                    }
                 }
             }
             monitor.start(queue: DispatchQueue(label: "continuity.network.monitor"))
@@ -400,9 +613,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         do {
             if !selectedTarget.isEmpty {
                 profile.preferredPeerAddress = selectedTarget
-                UserDefaults.standard.set(selectedTarget, forKey: "continuity.preferredPeerAddress")
-                try ProfileStore.save(profile)
-                self.profile = profile
+                // Automatic fallback is temporary; explicit selection is saved by selectPeerAndConnect.
             }
             let transport = try BLEMCFTransport(profile: profile)
             transport.status = { [weak self] in self?.note($0) }
@@ -483,7 +694,17 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         receiveClipboard(from: session)
         session.hotspotReceived = { [weak self] value in
             guard let self else { return }
-            guard value.isSuccess == true else { self.joiningHotspot = false; self.hotspotBusy = false; self.note("The phone rejected Auto Hotspot (reason \(value.mhsfailed_reason ?? -1))."); return }
+            let address = session.peerAddress ?? self.selectedTarget
+            guard value.isSuccess == true else {
+                self.joiningHotspot = false; self.hotspotBusy = false
+                if !address.isEmpty { self.hotspotCapability.markUnavailable(address, reason: value.mhsfailed_reason) }
+                self.note("The phone rejected Auto Hotspot (reason \(value.mhsfailed_reason ?? -1)). Automatic retries pause briefly; use Retry on the Auto Hotspot page after checking its setting.")
+                return
+            }
+            if !address.isEmpty {
+                self.hotspotCenter.store(address: address, credentials: value)
+                self.hotspotCapability.markAvailable(address)
+            }
             self.note("The phone enabled Auto Hotspot and returned its connection details.")
             if self.joiningHotspot {
                 self.joiningHotspot = false
@@ -499,6 +720,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
                 session.stop()
                 if self.session === session {
                     busy = false; connected = false
+                    hotspotCenter.invalidate(address: session.peerAddress ?? selectedTarget)   // far away → re-ask next time
                     updateNearbyConnections()
                     if shouldRetry { scheduleReconnect() }
                 }
@@ -513,6 +735,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
                 reconnectAttempt = 0
                 reconnectSecondsRemaining = 0
                 updateNearbyConnections()
+                refreshHotspotInformation(session)
                 if CommandLine.arguments.contains("--clipboard-feature-test"), let profile {
                     let feature = FeatureSession(appID: 10); diagnosticFeature = feature
                     feature.status = { self.trace("Command-path probe: " + $0) }
@@ -543,6 +766,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     func receiveClipboard(from session: ClipboardSession, name: String? = nil) {
         session.clipboardEnabled = automaticClipboard
         let peerName = name ?? targetDisplayName
+        session.status = { [weak self] message in self?.note("\(peerName): \(message)") }
         session.received = { [weak self, weak session] clip in
             guard let self, self.automaticClipboard, session?.clipboardEnabled == true else { return }
             self.receivedText = clip.text
@@ -552,7 +776,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
             self.lastClipboardDate = Date()
             let board = NSPasteboard.general; board.clearContents(); board.setString(clip.text, forType: .string)
             if let html = clip.html { board.setString(html, forType: .html) }
-            self.lastChange = board.changeCount; self.note("Received phone text and placed it on the Mac clipboard.")
+            self.lastChange = board.changeCount; self.note("Received text from \(peerName) and placed it on the Mac clipboard.")
             self.notifyClipboardArrival(summary: "Text copied from \(peerName)")
         }
         session.receivedImage = { [weak self, weak session] data in
@@ -568,7 +792,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
             }
             if let tiff = image.tiffRepresentation { item.setData(tiff, forType: .tiff) }
             let board = NSPasteboard.general; board.clearContents(); board.writeObjects([item])
-            self.lastChange = board.changeCount; self.note("Received phone image and placed it on the Mac clipboard.")
+            self.lastChange = board.changeCount; self.note("Received an image from \(peerName) and placed it on the Mac clipboard.")
             self.notifyClipboardArrival(summary: "Image (\(ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file))) copied from \(peerName)")
         }
     }
@@ -616,11 +840,21 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     }
 
     func updateNearbyConnections() {
+        let live = Set(clipboardSessions.compactMap(\.peerAddress))
+        for address in hotspotLinkedAddresses.subtracting(live) {
+            hotspotInformationStates[address] = nil
+            statusQueryIDs[address] = nil
+            statusQueries.removeValue(forKey: address)?.cancel()
+            statusRetryAfter[address] = nil
+            hotspotCenter.invalidate(address: address)
+        }
+        hotspotLinkedAddresses = live
         var addresses = lanPresence?.connectedPeers ?? []
         if connected, let address = session?.peerAddress { addresses.append(address) }
         addresses += nearbyClipboard.sessions.compactMap(\.peerAddress)
         clipboardPeerNames = addresses.compactMap { address in profile?.peers.first(where: { (try? ContinuityProfile.addressBytes($0.address)) == (try? ContinuityProfile.addressBytes(address)) })?.name }
         discovery.setConnectedPeers(addresses)
+        synchronizeBatteryWidget()
     }
 
     func disconnect() {
@@ -688,6 +922,26 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         } catch { status = error.localizedDescription }
     }
 
+    @Published var callingDiagnosticStatus = "Samsung Call & Text on Other Devices (CMC) registers this Mac over Wi-Fi and the Internet."
+    @Published var checkingCallingDiagnostics = false
+
+    func checkCallingDiagnostics(transport: Bool = false) {
+        guard !checkingCallingDiagnostics else { return }
+        checkingCallingDiagnostics = true
+        Task {
+            defer { checkingCallingDiagnostics = false }
+            do {
+                if transport {
+                    callingDiagnosticStatus = try await ContinuitySignIn.shared.checkCallingTransport(status: { self.callingDiagnosticStatus = $0 })
+                } else {
+                    callingDiagnosticStatus = try await ContinuitySignIn.shared.checkCallingAccount(status: { self.callingDiagnosticStatus = $0 })
+                }
+            } catch {
+                callingDiagnosticStatus = error.localizedDescription
+            }
+        }
+    }
+
     func probe(_ device: ContinuityDevice) {
         guard let profile, !busy, let port = UInt16(exactly: device.port) else { return }
         busy = true; status = "Verifying the Samsung account handshake…"
@@ -700,14 +954,11 @@ enum SidebarSection: String, CaseIterable, Identifiable {
 }
 
 struct LabView: View {
-    @Environment(\.colorScheme) private var scheme
-    @ObservedObject var model: LabModel
-    @ObservedObject var buds: BudsModel
-    @ObservedObject var features: FeaturesModel
-    @ObservedObject var hotspots: HotspotsModel
+    let model: LabModel
+    let buds: BudsModel
+    let features: FeaturesModel
+    let hotspots: HotspotsModel
     @Environment(\.openWindow) private var openWindow
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @ObservedObject private var calls = CallingController.shared
     @State var selectedSection: SidebarSection = {
         let args = CommandLine.arguments
         if args.contains("--buds-probe") { return .buds }
@@ -717,77 +968,29 @@ struct LabView: View {
     @State private var importing = false
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(LinearGradient(colors: [OneUI.blue, OneUI.deepBlue], startPoint: .topLeading, endPoint: .bottomTrailing))
-                            .frame(width: 34, height: 34)
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(AppVersion.appName)
-                            .font(.system(size: 14, weight: .bold, design: .rounded))
-                        Text(AppVersion.display)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-
+        NavigationSplitView {
+            VStack(spacing: 0) {
+                SidebarBrandHeader()
                 List(SidebarSection.allCases, selection: $selectedSection) { section in
-                    Label { Text(section.rawValue) } icon: {
-                        Image(systemName: section.symbol).foregroundStyle(selectedSection == section ? (scheme == .dark ? Color.white : OneUI.blue) : Color.secondary)
-                    }
-                        .font(.system(size: 13, weight: .medium))
+                    SidebarSectionRow(section: section, isSelected: selectedSection == section)
                         .tag(section)
                 }
                 .listStyle(.sidebar)
-
-                Spacer()
-
-                SidebarStatusFooter(model: model, calls: calls, buds: buds)
+                SidebarStatusFooter(model: model, calls: CallingController.shared, buds: buds)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 12)
             }
             .navigationSplitViewColumnWidth(min: 205, ideal: 220, max: 250)
         } detail: {
-            ZStack {
-                OneUI.canvasBackground(scheme)
-                    .ignoresSafeArea()
-
-                switch selectedSection {
-                case .home:
-                    HomePageView(
-                        model: model,
-                        buds: buds,
-                        features: features,
-                        calls: calls,
-                        selectedSection: $selectedSection
-                    )
-                case .clipboard:
-                    ClipboardPageView(model: model)
-                case .calls:
-                    CallsPanel()
-                case .buds:
-                    BudsPanel(model: buds)
-                case .nearby:
-                    NearbyDevicesPage(model: model, features: features, section: $selectedSection)
-                case .multiControl:
-                    MultiControlPage(model: model, features: features)
-                case .hotspots:
-                    HotspotsPage(model: model, hotspots: hotspots)
-                case .settings:
-                    SettingsPageView(model: model, features: features, importing: $importing)
-                }
-            }
+            LabDetailHost(
+                model: model,
+                buds: buds,
+                features: features,
+                hotspots: hotspots,
+                selectedSection: $selectedSection,
+                importing: $importing
+            )
         }
-        .navigationSplitViewStyle(.balanced)
-        .background(MainWindowAttachment())
         .frame(minWidth: 900, minHeight: 640)
         .onAppear {
             guard !AppVersion.isRenderingDemo else { return }
@@ -797,6 +1000,89 @@ struct LabView: View {
             AppWindowPolicy.shared.displayedSection = selectedSection
         }
         .onChange(of: selectedSection) { AppWindowPolicy.shared.displayedSection = $0 }
+    }
+}
+
+private struct SidebarBrandHeader: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(LinearGradient(colors: [OneUI.blue, OneUI.deepBlue], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 34, height: 34)
+                Image(systemName: "sparkles")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(AppVersion.appName)
+                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                Text(AppVersion.display)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+    }
+}
+
+private struct SidebarSectionRow: View {
+    @Environment(\.colorScheme) private var scheme
+    let section: SidebarSection
+    let isSelected: Bool
+
+    var body: some View {
+        Label { Text(section.rawValue) } icon: {
+            Image(systemName: section.symbol)
+                .foregroundStyle(isSelected ? (scheme == .dark ? Color.white : OneUI.blue) : Color.secondary)
+        }
+        .font(.system(size: 13, weight: .medium))
+    }
+}
+
+private struct LabDetailHost: View {
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject var model: LabModel
+    let buds: BudsModel
+    let features: FeaturesModel
+    let hotspots: HotspotsModel
+    @Binding var selectedSection: SidebarSection
+    @Binding var importing: Bool
+
+    var body: some View {
+        ZStack {
+            OneUI.canvasBackground(scheme)
+                .ignoresSafeArea()
+
+            switch selectedSection {
+            case .home:
+                HomePageView(
+                    model: model,
+                    buds: buds,
+                    features: features,
+                    calls: CallingController.shared,
+                    selectedSection: $selectedSection
+                )
+            case .clipboard:
+                ClipboardPageView(model: model)
+            case .calls:
+                CallsPanel()
+            case .buds:
+                BudsPanel(model: buds)
+            case .nearby:
+                NearbyDevicesPage(model: model, features: features, section: $selectedSection)
+            case .multiControl:
+                MultiControlPage(model: model, features: features)
+            case .hotspots:
+                HotspotsPage(model: model, hotspots: hotspots)
+            case .settings:
+                SettingsPageView(model: model, features: features, importing: $importing)
+            }
+        }
+        .background(MainWindowAttachment())
         .onChange(of: model.connected) { isConnected in
             features.sharedCommand = isConnected ? model.session : nil
             features.sharedCommandPeerAddress = isConnected ? model.selectedTarget : nil
@@ -845,6 +1131,9 @@ private struct SidebarStatusFooter: View {
                 Text(headline)
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
+                if let peer = model.activePeer, let battery = model.batteryPercent(for: peer.address) {
+                    DeviceBatteryBadge(percent: battery)
+                }
             }
             Text(model.status)
                 .font(.system(size: 10))
@@ -978,6 +1267,7 @@ struct HomePageView: View {
                     RecentClipboardCard(model: model, selectedSection: $selectedSection)
                     NearbyEcosystemCard(model: model)
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
             .padding(28)
         }
@@ -985,7 +1275,7 @@ struct HomePageView: View {
 
     private var statusText: String {
         switch model.visualState {
-        case .connected(let name): return "Connected · \(name)"
+        case .connected: return model.homeConnected ? "Connected · \(model.homePeer?.name ?? "Galaxy phone")" : "Galaxy connections active"
         case .connecting: return "Connecting…"
         case .reconnecting(_, let s): return "Reconnecting in \(s)s"
         case .searching: return "Searching Nearby"
@@ -1017,22 +1307,22 @@ private struct HeroDeviceCard: View {
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
                             .fill(
                                 LinearGradient(
-                                    colors: model.connected ? [OneUI.blue, OneUI.deepBlue] : [Color.primary.opacity(0.10), Color.primary.opacity(0.05)],
+                                    colors: model.homeConnected ? [OneUI.blue, OneUI.deepBlue] : [Color.primary.opacity(0.10), Color.primary.opacity(0.05)],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 )
                             )
                             .frame(width: 66, height: 66)
-                        Image(systemName: "iphone.gen3")
+                        Image(systemName: model.homePeer?.deviceType?.lowercased() == "phone" ? "iphone.gen3" : "ipad")
                             .font(.system(size: 30, weight: .semibold))
-                            .foregroundStyle(model.connected ? Color.white : Color.primary)
+                            .foregroundStyle(model.homeConnected ? Color.white : Color.primary)
                     }
 
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 8) {
-                            Text(model.profile == nil ? "Welcome to Galaxy Continuity" : model.targetDisplayName)
+                            Text(model.profile == nil ? "Welcome to Galaxy Continuity" : (model.homePeer?.name ?? "Galaxy Phone"))
                                 .font(.system(size: 22, weight: .bold, design: .rounded))
-                            if let modelCode = model.targetModelName, !modelCode.isEmpty {
+                            if let modelCode = model.homePeer?.model, !modelCode.isEmpty {
                                 Text(modelCode)
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(.secondary)
@@ -1041,15 +1331,18 @@ private struct HeroDeviceCard: View {
                                     .background(Capsule().fill(Color.primary.opacity(0.07)))
                             }
                         }
-                        Text(subtitleText)
+                        if let peer = model.homePeer, let battery = model.batteryPercent(for: peer.address) {
+                            DeviceBatteryBadge(percent: battery)
+                        }
+                        Text(model.homeConnected ? "Authenticated clipboard session active with this device." : (model.hasClipboardLinks ? "This device is not connected. Other Galaxy device connections remain active." : subtitleText))
                             .font(.system(size: 13))
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
 
                         HStack(spacing: 8) {
                             OneUIStatusPill(
-                                model.connected ? "Bluetooth" : (model.autoConnect ? "Smart Auto-Connect" : "Manual Mode"),
-                                tone: model.connected ? .connected : .active,
+                                model.homeConnected ? "Bluetooth" : (model.autoConnect ? "Smart Auto-Connect" : "Manual Mode"),
+                                tone: model.homeConnected ? .connected : .active,
                                 symbol: "antenna.radiowaves.left.and.right"
                             )
                             if !model.lanPeers.isEmpty {
@@ -1075,7 +1368,7 @@ private struct HeroDeviceCard: View {
                             }
                             .buttonStyle(OneUIPrimaryButtonStyle())
                             .disabled(model.signingIn)
-                        } else if model.connected || model.busy {
+                        } else if model.hasClipboardLinks || model.busy {
                             Button("Pause Device Connections") {
                                 model.pauseConnection()
                             }
@@ -1124,7 +1417,7 @@ private struct RecentClipboardCard: View {
     @Binding var selectedSection: SidebarSection
 
     var body: some View {
-        OneUICard {
+        OneUICard(fillHeight: true) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
                     Label("Clipboard Continuity", systemImage: "doc.on.clipboard")
@@ -1143,7 +1436,7 @@ private struct RecentClipboardCard: View {
                             .frame(width: 72, height: 72)
                             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Photo Received from Phone")
+                            Text("Photo Received from Galaxy")
                                 .font(.system(size: 14, weight: .semibold))
                             Text(ByteCountFormatter.string(fromByteCount: Int64(model.receivedImageBytes), countStyle: .file) + " · Ready to paste (⌘V)")
                                 .font(.system(size: 12))
@@ -1185,7 +1478,7 @@ private struct NearbyEcosystemCard: View {
     @ObservedObject var model: LabModel
 
     var body: some View {
-        OneUICard {
+        OneUICard(fillHeight: true) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Label("Nearby Devices", systemImage: "dot.radiowaves.left.and.right")
@@ -1216,6 +1509,7 @@ private struct NearbyEcosystemCard: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(peer.name)
                                         .font(.system(size: 13, weight: .semibold))
+                                    if let battery = model.batteryPercent(for: peer.address) { DeviceBatteryBadge(percent: battery) }
                                     Text(peer.connected ? "Connected" : peer.bluetoothNearby ? "Nearby over Bluetooth" : "Found on local network")
                                         .font(.system(size: 11))
                                         .foregroundStyle(.secondary)
@@ -1406,6 +1700,41 @@ struct SettingsPageView: View {
                 UpdatesCard(canInstall: !features.multi.controlling && !features.busy && features.storage.mountURL == nil)
 
                 OneUICard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("Apple Batteries widget", systemImage: "battery.100percent").font(.headline)
+                        Toggle("Share Galaxy battery levels with macOS", isOn: $model.batteryWidgetEnabled)
+                            .toggleStyle(OneUIAlignedSwitchStyle())
+                            .help("Publishes authenticated, fresh battery readings as accessories. Turning this off removes the entries immediately.")
+                        Text(model.batteryWidgetStatus).font(.caption).foregroundStyle(.secondary)
+                        Text("Add Apple's Batteries widget to your desktop or Notification Center. Fresh readings from connected Galaxy devices are shared with macOS. Charging state is unavailable; no charging indicator is supplied.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                OneUICard {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Label("SIP Features", systemImage: "lock.shield")
+                                .font(.system(size: 16, weight: .bold, design: .rounded))
+                            Spacer()
+                            Button("Check SIP") {
+                                PhoneAppBridge.shared.refreshSIP()
+                                model.wifiMenu.refreshSIP()
+                            }
+                            .buttonStyle(OneUISecondaryButtonStyle())
+                        }
+                        Text("Optional system integrations that require System Integrity Protection (SIP) to be disabled on this Mac.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Divider()
+                        PhoneAppIntegrationSection(bridge: PhoneAppBridge.shared)
+                        Divider()
+                        WiFiMenuHotspotSection(wifiMenu: model.wifiMenu)
+                    }
+                }
+
+                OneUICard {
                     DisclosureGroup("Advanced & Migration Tools", isExpanded: $showAdvanced) {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("Credentials are stored in \(ContinuityLoginStorage.description).")
@@ -1425,6 +1754,35 @@ struct SettingsPageView: View {
                                     .buttonStyle(OneUISecondaryButtonStyle())
                                     .disabled(model.signingIn || model.busy)
                                 }
+                            }
+
+                            Divider()
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Diagnosis")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text("The Mac and phone can use different Internet connections. Samsung Call & text on other devices must be enabled on the phone.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 10) {
+                                    Button(model.checkingCallingDiagnostics ? "Checking…" : "Check Calling Account") {
+                                        model.checkCallingDiagnostics()
+                                    }
+                                    .buttonStyle(OneUISecondaryButtonStyle())
+                                    .disabled(model.checkingCallingDiagnostics)
+
+                                    Button("Check Calling Server") {
+                                        model.checkCallingDiagnostics(transport: true)
+                                    }
+                                    .buttonStyle(OneUISecondaryButtonStyle())
+                                    .disabled(model.checkingCallingDiagnostics)
+                                }
+                                Text(model.callingDiagnosticStatus)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
 
                             Divider()
@@ -1468,18 +1826,35 @@ struct MenuBarExtraView: View {
     @ObservedObject var buds: BudsModel
     @ObservedObject var calls: CallingController
     @ObservedObject var hotspots: HotspotsModel
+    private var connectionText: String {
+        if model.userPaused { return "Connection Paused" }
+        guard model.hasClipboardLinks else { return model.status }
+        if model.homeConnected, let peer = model.homePeer { return "Connected to \(peer.name)" }
+        if let peer = model.activePeer { return "Other device connected · \(peer.name)" }
+        return "Galaxy device connections active"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("\(AppVersion.appName) · \(AppVersion.display)")
                 .font(.headline)
-            Text(model.connected ? "Connected to \(model.targetDisplayName)" : (model.userPaused ? "Connection Paused" : model.status))
+            Text(connectionText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if let peer = model.activePeer, let battery = model.batteryPercent(for: peer.address) {
+                Text("Battery · \(battery)%").font(.caption).foregroundStyle(.secondary)
+            }
+            if model.connectedPeers.count > 1 {
+                Menu("Connected Devices") {
+                    ForEach(model.connectedPeers, id: \.address) { peer in
+                        Text(peer.name + (model.batteryPercent(for: peer.address).map { " · \($0)%" } ?? ""))
+                    }
+                }
+            }
 
             Divider()
 
-            Button("Send Mac Clipboard to Phone") {
+            Button("Send Mac Clipboard to Galaxy Devices") {
                 model.sendClipboard()
             }
             .disabled(!model.automaticClipboard || !model.hasClipboardLinks)
@@ -1505,7 +1880,7 @@ struct MenuBarExtraView: View {
 
             Divider()
 
-            if model.connected || model.busy {
+            if model.hasClipboardLinks || model.busy {
                 Button("Pause Automatic Connection") {
                     model.pauseConnection()
                 }
@@ -1526,6 +1901,7 @@ struct MenuBarExtraView: View {
                 NSApplication.shared.terminate(nil)
             }
         }
+        .onAppear { model.refreshHotspotInformation() }
     }
 }
 
@@ -1566,7 +1942,7 @@ struct MenuBarExtraView: View {
         }
         .defaultSize(width: 960, height: 680)
 
-        MenuBarExtra(AppVersion.appName, systemImage: model.connected ? "iphone.radiowaves.left.and.right" : "iphone") {
+        MenuBarExtra(AppVersion.appName, systemImage: model.hasClipboardLinks ? "iphone.radiowaves.left.and.right" : "iphone") {
             MenuBarExtraView(model: model, buds: buds, calls: CallingController.shared, hotspots: hotspots)
         }
     }

@@ -52,6 +52,14 @@ public final class MCFTransport: MCFConnection {
             })
         }
     }
+    /// Raw pre-framed socket write for synchronous sends off the main actor
+    /// (the pointer worker). Captured on the main actor; NWConnection itself
+    /// is thread-safe, so the closure can run from any thread.
+    var blockingWriter: (Data, @escaping (Error?) -> Void) -> Void {
+        { [socket] content, completion in
+            socket.send(content: content, completion: .contentProcessed { error in completion(error) })
+        }
+    }
     private func more() async throws {
         let data: Data = try await withCheckedThrowingContinuation { continuation in
             socket.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, complete, error in

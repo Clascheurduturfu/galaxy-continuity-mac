@@ -11,6 +11,7 @@ import Darwin
 
 enum ConnectionVisualState: Equatable {
     case signedOut
+    case refreshing
     case searching
     case connecting(String)
     case connected(String)
@@ -52,6 +53,7 @@ enum HotspotInformationQueryState { case checking, unanswered }
     @Published var discoveryStatus = "Looking for Samsung devices…"
     @Published var status = "Sign in with Samsung, or import a Galaxy Connect connection."
     @Published var signingIn = false
+    @Published var refreshingProfile = false
     @Published var hasNativeSignIn = false
     @Published var accountEmail = ""
     private var started = false
@@ -110,6 +112,13 @@ enum HotspotInformationQueryState { case checking, unanswered }
     private var reconnectTask: Task<Void, Never>?
     private var diagnosticFeature: FeatureSession?
     private var startupTask: Task<Void, Never>?
+    private var profileRefreshTask: Task<Void, Never>?
+    private var profileExpiryTask: Task<Void, Never>?
+    private var profileRefreshAttempt = 0
+    private var lastProactiveRefreshExpiresAt: Int64?
+    private var autoRefreshAuthBlocked = false
+    private var expiredImportedProfile = false
+    private var authGeneration = 0
     var clipboardTimer: Timer?
     /// Galaxy PCs (Galaxy Book) reached over the local network, alongside the phone.
     var lanPresence: LANPresence?
@@ -251,6 +260,7 @@ enum HotspotInformationQueryState { case checking, unanswered }
     }
 
     var visualState: ConnectionVisualState {
+        if refreshingProfile && !hasClipboardLinks { return .refreshing }
         guard profile != nil else { return .signedOut }
         if userPaused { return .paused }
         if hasClipboardLinks { return .connected(activePeer?.name ?? "Galaxy devices") }
@@ -368,26 +378,42 @@ enum HotspotInformationQueryState { case checking, unanswered }
                 do { try await Task.detached { try ContinuityLoginStorage.importKeychainForTesting() }.value }
                 catch { note(error.localizedDescription) }
             }
-            let stored = await Task.detached { try? ProfileStore.load() }.value
+            let storedState = await Task.detached { try? ProfileStore.loadState() }.value
             guard !Task.isCancelled else { return }
-            if let value = stored, profile == nil {
+            let savedSignIn = await Task.detached { (try? signInService.hasStoredSignIn()) ?? false }.value
+            guard !Task.isCancelled else { return }
+            hasNativeSignIn = savedSignIn
+            accountEmail = (try? signInService.signedInAccountLabel()) ?? ""
+            switch storedState {
+            case .valid(let value) where profile == nil:
+                expiredImportedProfile = false
                 profile = value; discovery.profile = value; status = "Scanning for your Galaxy devices…"
                 selectedTarget = selectBestTarget(for: value)
                 // Test hook: --peer <address> picks another registered device, such as a tablet.
                 if let i = args.firstIndex(of: "--peer"), i + 1 < args.count, value.peers.contains(where: { $0.address == args[i + 1] }) { selectedTarget = args[i + 1] }
                 discovery.stop(); discovery.start()
                 startLANPresence(value)
+            case .expired(let expiredProfile) where profile == nil:
+                if savedSignIn && !expiredProfile.borrowedIdentity {
+                    expiredImportedProfile = false
+                    selectedTarget = selectBestTarget(for: expiredProfile)
+                    note("Saved Samsung Continuity account key expired; refreshing automatically…")
+                } else {
+                    expiredImportedProfile = expiredProfile.borrowedIdentity
+                    note(expiredProfile.borrowedIdentity ? ContinuityProfile.expiryErrorMessageImported : ContinuityProfile.expiryErrorMessageNative)
+                }
+            default:
+                break
             }
-            let savedSignIn = await Task.detached { (try? signInService.hasStoredSignIn()) ?? false }.value
-            guard !Task.isCancelled else { return }
-            hasNativeSignIn = savedSignIn
-            accountEmail = (try? signInService.signedInAccountLabel()) ?? ""
             if args.contains("--start-sign-in") { signIn() }
-            if args.contains("--refresh-sign-in") { signIn(refresh: true) }
-            if args.contains("--start-probe") || (autoConnect && profile != nil && !userPaused) {
-                try? await Task.sleep(nanoseconds: 600_000_000)
-                guard !Task.isCancelled else { return }
-                connectBluetooth()
+            else if args.contains("--refresh-sign-in") { signIn(refresh: true) }
+            else {
+                scheduleProfileExpiryCheck()
+                if args.contains("--start-probe") || (autoConnect && profile != nil && !userPaused && !refreshingProfile) {
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    guard !Task.isCancelled else { return }
+                    connectBluetooth()
+                }
             }
         }
         batteryPublisher.changed = { [weak self] in
@@ -434,6 +460,7 @@ enum HotspotInformationQueryState { case checking, unanswered }
                     self.statusRetryAfter.removeAll(); self.hotspotInformationStates.removeAll()
                     self.hotspotCenter.invalidate(); self.batteryPublisher.clear()
                     if !self.batteryPublishingSuspended { self.refreshHotspotInformation() }
+                    self.scheduleProfileExpiryCheck()
                 }
             }
         }
@@ -465,8 +492,10 @@ enum HotspotInformationQueryState { case checking, unanswered }
                     self.batteryPublishingSuspended = false
                     self.refreshHotspotInformation()
                     self.reconnectAttempt = 0
+                    self.profileRefreshAttempt = 0
+                    self.scheduleProfileExpiryCheck()
                     self.lanPresence?.connectPCs()
-                    if self.autoConnect, !self.userPaused, !self.connected, !self.busy {
+                    if self.autoConnect, !self.userPaused, !self.connected, !self.busy, !self.refreshingProfile, self.profile?.isExpired() == false {
                         self.scheduleReconnect(immediate: true)
                     }
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -490,6 +519,12 @@ enum HotspotInformationQueryState { case checking, unanswered }
                     guard let self else { return }
                     if path.status == .satisfied {
                         self.lanPresence?.connectPCs()
+                        if self.hasNativeSignIn, !self.autoRefreshAuthBlocked, !self.expiredImportedProfile,
+                           !self.refreshingProfile, !self.signingIn,
+                           (self.profile == nil || self.profile?.isExpired() == true) {
+                            self.profileRefreshAttempt = 0
+                            self.scheduleProfileExpiryCheck()
+                        }
                         if !signature.isEmpty {
                             CallingController.shared.recoverAfterSystemEvent(.networkReady(signature: signature))
                         }
@@ -561,7 +596,7 @@ enum HotspotInformationQueryState { case checking, unanswered }
     }
 
     private func scheduleReconnect(immediate: Bool = false) {
-        guard autoConnect, !userPaused, profile != nil, !signingIn else { return }
+        guard autoConnect, !userPaused, let profile, !profile.isExpired(), !signingIn, !refreshingProfile else { return }
         cancelReconnectTimer()
         if immediate {
             reconnectTask = Task {
@@ -604,7 +639,20 @@ enum HotspotInformationQueryState { case checking, unanswered }
     }
 
     func connectBluetooth() {
-        guard var profile, !busy, !connected, !signingIn else { return }
+        guard var profile, !busy, !connected, !signingIn, !refreshingProfile else { return }
+        if profile.isExpired() {
+            cancelReconnectTimer()
+            if hasNativeSignIn && !profile.borrowedIdentity {
+                if autoRefreshAuthBlocked {
+                    note(ContinuityAuthFailure.masterTokenExpired.localizedDescription)
+                } else {
+                    triggerAutoProfileRefresh(reason: "expired key before connect", resetBackoff: false)
+                }
+            } else {
+                note(profile.borrowedIdentity ? ContinuityProfile.expiryErrorMessageImported : ContinuityProfile.expiryErrorMessageNative)
+            }
+            return
+        }
         if !CommandLine.arguments.contains("--peer"),
            let nearby = nearbyPeers.first(where: { $0.bluetoothConnectable && ["phone", "tablet", "tab"].contains($0.deviceType?.lowercased() ?? "") && !nearbyClipboard.connectedAddresses.contains($0.id) }),
            !nearbyPeers.contains(where: { $0.address == selectedTarget && $0.bluetoothConnectable }) { selectedTarget = nearby.address }
@@ -625,27 +673,183 @@ enum HotspotInformationQueryState { case checking, unanswered }
         }
     }
 
-    func signIn(refresh: Bool = false) {
-        guard !signingIn else { return }; startupTask?.cancel(); pauseConnection(); userPaused = false; signingIn = true
-        Task {
-            defer { signingIn = false; hasNativeSignIn = (try? ContinuitySignIn.shared.hasStoredSignIn()) ?? false; accountEmail = (try? ContinuitySignIn.shared.signedInAccountLabel()) ?? "" }
+    private func cancelProfileRefreshTasks() {
+        profileExpiryTask?.cancel(); profileExpiryTask = nil
+        profileRefreshTask?.cancel(); profileRefreshTask = nil
+        refreshingProfile = false
+    }
+
+    private func applyRefreshedProfile(_ value: ContinuityProfile, manual: Bool) throws {
+        var updated = value
+        if updated.peers.contains(where: { $0.address == selectedTarget }) {
+            updated.preferredPeerAddress = selectedTarget
+        }
+        let previous = profile
+        try ProfileStore.save(updated)
+        profile = updated
+        discovery.profile = updated
+        selectedTarget = selectBestTarget(for: updated)
+        expiredImportedProfile = false
+        autoRefreshAuthBlocked = false
+        profileRefreshAttempt = 0
+        if previous?.expiresAt != updated.expiresAt {
+            lastProactiveRefreshExpiresAt = nil
+        }
+        let credentialsChanged = previous == nil
+            || previous?.accountKey != updated.accountKey
+            || previous?.accountFingerprint != updated.accountFingerprint
+            || previous?.revision != updated.revision
+            || previous?.localBluetoothAddress != updated.localBluetoothAddress
+            || previous?.peers.map(\.address) != updated.peers.map(\.address)
+        if manual || credentialsChanged {
+            discovery.stop(); devices = []; discovery.start()
+            startLANPresence(updated)
+            updateClipboardPool()
+        }
+        if manual {
+            note("Native Mac enrollment completed. Connecting to your Galaxy device…")
+            if autoConnect { connectBluetooth() }
+        } else if !connected && !busy {
+            note("Samsung Continuity account key refreshed.")
+            reconnectAttempt = 0
+            if autoConnect && !userPaused { connectBluetooth() }
+        } else {
+            trace("Proactively refreshed Samsung Continuity account key.")
+        }
+        scheduleProfileExpiryCheck()
+    }
+
+    func scheduleProfileExpiryCheck() {
+        profileExpiryTask?.cancel(); profileExpiryTask = nil
+        guard !AppVersion.isRenderingDemo, !AppVersion.isWindowSelfTest,
+              !signingIn, !refreshingProfile, !expiredImportedProfile else { return }
+        switch ContinuityProfileRefreshPolicy.nextAction(
+            for: profile,
+            hasNativeSignIn: hasNativeSignIn,
+            authBlocked: autoRefreshAuthBlocked,
+            lastProactiveAttemptExpiresAt: lastProactiveRefreshExpiresAt
+        ) {
+        case .none:
+            return
+        case .refreshNow:
+            triggerAutoProfileRefresh(
+                reason: (profile?.isExpired() == false) ? "proactive key refresh" : "expired profile",
+                resetBackoff: false
+            )
+        case .schedule(let delay, _):
+            // Wake at least once a day so sleep/clock drift never delays an expiry check.
+            let sleepSeconds = max(1.0, min(delay, 86_400))
+            profileExpiryTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.scheduleProfileExpiryCheck()
+            }
+        }
+    }
+
+    private func triggerAutoProfileRefresh(reason: String, resetBackoff: Bool) {
+        guard !AppVersion.isRenderingDemo, !AppVersion.isWindowSelfTest,
+              hasNativeSignIn, !autoRefreshAuthBlocked, !expiredImportedProfile,
+              !signingIn, !refreshingProfile else { return }
+        if let profile, profile.borrowedIdentity { return }
+        if resetBackoff { profileRefreshAttempt = 0 }
+        profileExpiryTask?.cancel(); profileExpiryTask = nil
+        let generation = authGeneration
+        let wasExpiredOrMissing = profile == nil || profile?.isExpired() == true
+        if wasExpiredOrMissing { cancelReconnectTimer() }
+        if let current = profile, !current.isExpired() {
+            lastProactiveRefreshExpiresAt = current.expiresAt
+        }
+        refreshingProfile = true
+        if wasExpiredOrMissing {
+            note("Refreshing expired Samsung Continuity account key…")
+        } else {
+            trace("Refreshing Samsung Continuity account key (\(reason))…")
+        }
+        profileRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.authGeneration == generation {
+                    self.refreshingProfile = false
+                    self.profileRefreshTask = nil
+                }
+            }
             do {
-                var value: ContinuityProfile
+                let refreshed = try await ContinuitySignIn.shared.refresh(status: { [weak self] message in
+                    guard let self else { return }
+                    if wasExpiredOrMissing { self.note(message) } else { self.trace(message) }
+                })
+                guard !Task.isCancelled, self.authGeneration == generation else { return }
+                self.refreshingProfile = false
+                self.profileRefreshTask = nil
+                try self.applyRefreshedProfile(refreshed, manual: false)
+            } catch is CancellationError {
+                return
+            } catch let failure as ContinuityAuthFailure {
+                guard self.authGeneration == generation else { return }
+                self.autoRefreshAuthBlocked = true
+                self.cancelReconnectTimer()
+                self.note(failure.localizedDescription)
+            } catch {
+                guard !Task.isCancelled, self.authGeneration == generation else { return }
+                let delay = ContinuityProfileRefreshPolicy.retryDelay(forAttempt: self.profileRefreshAttempt)
+                self.profileRefreshAttempt += 1
+                if wasExpiredOrMissing {
+                    self.note("Could not refresh Samsung Continuity key (\(error.localizedDescription)). Retrying in \(Int(delay))s…")
+                    self.profileExpiryTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        guard !Task.isCancelled else { return }
+                        self?.triggerAutoProfileRefresh(reason: "retry", resetBackoff: false)
+                    }
+                } else {
+                    self.trace("Proactive Continuity key refresh failed: \(error.localizedDescription)")
+                    self.profileExpiryTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        guard !Task.isCancelled else { return }
+                        self?.scheduleProfileExpiryCheck()
+                    }
+                }
+            }
+        }
+    }
+
+    func signIn(refresh: Bool = false) {
+        guard !signingIn else { return }
+        authGeneration += 1
+        let generation = authGeneration
+        startupTask?.cancel(); cancelProfileRefreshTasks(); pauseConnection(); userPaused = false
+        autoRefreshAuthBlocked = false; expiredImportedProfile = false; profileRefreshAttempt = 0
+        signingIn = true
+        Task {
+            defer {
+                if self.authGeneration == generation {
+                    self.signingIn = false
+                    self.hasNativeSignIn = (try? ContinuitySignIn.shared.hasStoredSignIn()) ?? false
+                    self.accountEmail = (try? ContinuitySignIn.shared.signedInAccountLabel()) ?? ""
+                    self.scheduleProfileExpiryCheck()
+                }
+            }
+            do {
+                let value: ContinuityProfile
                 if refresh { value = try await ContinuitySignIn.shared.refresh(status: note, renewTokens: CommandLine.arguments.contains("--refresh-sign-in")) }
                 else { value = try await ContinuitySignIn.shared.signIn(status: note) }
-                if value.peers.contains(where: { $0.address == selectedTarget }) { value.preferredPeerAddress = selectedTarget }
-                try ProfileStore.save(value); profile = value; discovery.profile = value
-                selectedTarget = selectBestTarget(for: value)
-                discovery.stop(); devices = []; discovery.start()
-                startLANPresence(value)
-                note("Native Mac enrollment completed. Connecting to your Galaxy device…")
-                if autoConnect { connectBluetooth() }
-            } catch { note(error.localizedDescription) }
+                guard !Task.isCancelled, self.authGeneration == generation else { return }
+                self.signingIn = false
+                self.hasNativeSignIn = (try? ContinuitySignIn.shared.hasStoredSignIn()) ?? false
+                self.accountEmail = (try? ContinuitySignIn.shared.signedInAccountLabel()) ?? ""
+                try self.applyRefreshedProfile(value, manual: true)
+            } catch {
+                guard self.authGeneration == generation else { return }
+                note(error.localizedDescription)
+            }
         }
     }
 
     func signOut() {
-        guard !signingIn else { return }; startupTask?.cancel(); cancelReconnectTimer(); disconnect(); nearbyClipboard.stop(); lanPresence?.stop(); lanPresence = nil
+        guard !signingIn else { return }
+        authGeneration += 1
+        startupTask?.cancel(); cancelProfileRefreshTasks(); cancelReconnectTimer(); disconnect(); nearbyClipboard.stop(); lanPresence?.stop(); lanPresence = nil
+        autoRefreshAuthBlocked = false; expiredImportedProfile = false; lastProactiveRefreshExpiresAt = nil; profileRefreshAttempt = 0
         do {
             try ContinuitySignIn.shared.signOut(); hasNativeSignIn = false; accountEmail = ""
             if profile?.borrowedIdentity == false { try ProfileStore.delete(); profile = nil; discovery.profile = nil; devices = [] }
@@ -655,10 +859,11 @@ enum HotspotInformationQueryState { case checking, unanswered }
 
     func importSavedLogin() {
         guard !busy, !signingIn else { return }
-        startupTask?.cancel(); signingIn = true
+        authGeneration += 1
+        startupTask?.cancel(); cancelProfileRefreshTasks(); autoRefreshAuthBlocked = false; expiredImportedProfile = false; signingIn = true
         note("Copying this app's existing login. macOS may ask for Keychain access once.")
         Task {
-            defer { signingIn = false }
+            defer { signingIn = false; scheduleProfileExpiryCheck() }
             do {
                 try await Task.detached { try ContinuityLoginStorage.importKeychainForTesting() }.value
                 profile = try ProfileStore.load(); discovery.profile = profile
@@ -722,7 +927,11 @@ enum HotspotInformationQueryState { case checking, unanswered }
                     busy = false; connected = false
                     hotspotCenter.invalidate(address: session.peerAddress ?? selectedTarget)   // far away → re-ask next time
                     updateNearbyConnections()
-                    if shouldRetry { scheduleReconnect() }
+                    if self.profile?.isExpired() == true {
+                        self.scheduleProfileExpiryCheck()
+                    } else if shouldRetry {
+                        scheduleReconnect()
+                    }
                 }
             }
             do {
@@ -913,11 +1122,14 @@ enum HotspotInformationQueryState { case checking, unanswered }
         guard let pending else { return }
         do {
             let value = try ProfileStore.decrypt(pending, code: code.trimmingCharacters(in: .whitespacesAndNewlines))
-            startupTask?.cancel()
+            authGeneration += 1
+            startupTask?.cancel(); cancelProfileRefreshTasks()
+            expiredImportedProfile = false; autoRefreshAuthBlocked = false
             try ProfileStore.save(value); profile = value; discovery.profile = value
             selectedTarget = selectBestTarget(for: value)
             self.pending = nil; code = ""; discovery.stop(); devices = []; discovery.start(); status = "Connected profile imported. Scanning…"
             startLANPresence(value)
+            scheduleProfileExpiryCheck()
             if autoConnect { connectBluetooth() }
         } catch { status = error.localizedDescription }
     }
@@ -1151,7 +1363,7 @@ private struct SidebarStatusFooter: View {
     private var dotColor: Color {
         switch model.visualState {
         case .connected: return OneUI.green
-        case .connecting, .reconnecting: return OneUI.amber
+        case .refreshing, .connecting, .reconnecting: return OneUI.amber
         case .searching: return OneUI.blue
         case .paused, .signedOut: return .secondary
         }
@@ -1160,6 +1372,7 @@ private struct SidebarStatusFooter: View {
     private var headline: String {
         switch model.visualState {
         case .connected(let name): return name
+        case .refreshing: return "Refreshing key…"
         case .connecting(let name): return "Connecting to \(name)…"
         case .reconnecting(_, let s): return "Retry in \(s)s…"
         case .searching: return "Searching nearby…"
@@ -1276,6 +1489,7 @@ struct HomePageView: View {
     private var statusText: String {
         switch model.visualState {
         case .connected: return model.homeConnected ? "Connected · \(model.homePeer?.name ?? "Galaxy phone")" : "Galaxy connections active"
+        case .refreshing: return "Refreshing Account Key…"
         case .connecting: return "Connecting…"
         case .reconnecting(_, let s): return "Reconnecting in \(s)s"
         case .searching: return "Searching Nearby"
@@ -1287,7 +1501,7 @@ struct HomePageView: View {
     private var statusTone: StatusTone {
         switch model.visualState {
         case .connected: return .connected
-        case .connecting, .reconnecting: return .warning
+        case .refreshing, .connecting, .reconnecting: return .warning
         case .searching: return .active
         case .paused, .signedOut: return .neutral
         }
@@ -1398,6 +1612,8 @@ private struct HeroDeviceCard: View {
         switch model.visualState {
         case .signedOut:
             return "Sign in with your Samsung account to enroll this Mac and automatically link your Galaxy devices."
+        case .refreshing:
+            return "Refreshing your Samsung Continuity account key automatically…"
         case .connected:
             return "Authenticated session active. Text and images sync automatically across your clipboard."
         case .connecting(let name):
@@ -1657,11 +1873,11 @@ struct SettingsPageView: View {
                             .disabled(model.signingIn)
 
                             if model.hasNativeSignIn {
-                                Button("Refresh Mac Connection") {
+                                Button(model.refreshingProfile ? "Refreshing…" : "Refresh Mac Connection") {
                                     model.signIn(refresh: true)
                                 }
                                 .buttonStyle(OneUISecondaryButtonStyle())
-                                .disabled(model.signingIn)
+                                .disabled(model.signingIn || model.refreshingProfile)
 
                                 Button("Sign Out") {
                                     model.signOut()

@@ -51,4 +51,116 @@ final class EnrollmentTests: XCTestCase {
         XCTAssertThrowsError(try ContinuityAuthCrypto.callback("zz", key: "synthetic"))
         XCTAssertThrowsError(try ContinuityAuthCrypto.callback(String(repeating: "00", count: 20000), key: "synthetic"))
     }
+    func testProfileExpiryValidationAndMessages() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let peer = ContinuityProfile.Peer(address: "11:12:13:14:15:16", name: "Synthetic phone", deviceType: "phone")
+        let nativeExpired = ContinuityProfile(
+            accountKey: Data(repeating: 7, count: 32),
+            localBluetoothAddress: "01:02:03:04:05:06",
+            peers: [peer],
+            expiresAt: nowMs - 1000,
+            borrowedIdentity: false
+        )
+        XCTAssertTrue(nativeExpired.isExpired(at: now))
+        XCTAssertNoThrow(try nativeExpired.validateStructure())
+        XCTAssertThrowsError(try nativeExpired.validate(at: now)) { error in
+            XCTAssertEqual(error.localizedDescription, ContinuityProfile.expiryErrorMessageNative)
+            XCTAssertFalse(error.localizedDescription.contains("Export a fresh profile from Galaxy Connect"))
+        }
+
+        let importedExpired = ContinuityProfile(
+            accountKey: Data(repeating: 7, count: 32),
+            localBluetoothAddress: "01:02:03:04:05:06",
+            peers: [peer],
+            expiresAt: nowMs - 1000,
+            borrowedIdentity: true
+        )
+        XCTAssertThrowsError(try importedExpired.validate(at: now)) { error in
+            XCTAssertEqual(error.localizedDescription, ContinuityProfile.expiryErrorMessageImported)
+        }
+
+        let malformed = ContinuityProfile(
+            accountKey: Data(repeating: 7, count: 16),
+            localBluetoothAddress: "01:02:03:04:05:06",
+            peers: [peer],
+            expiresAt: nowMs + 60_000,
+            borrowedIdentity: false
+        )
+        XCTAssertThrowsError(try malformed.validateStructure()) { error in
+            XCTAssertEqual(error.localizedDescription, ContinuityProfile.invalidErrorMessage)
+        }
+
+        let encodedExpired = try JSONEncoder().encode(nativeExpired)
+        if case .expired(let decoded) = try ProfileStore.decodeState(encodedExpired, at: now) {
+            XCTAssertEqual(decoded.expiresAt, nativeExpired.expiresAt)
+        } else {
+            XCTFail("Expected .expired state for expired profile data")
+        }
+        if case .missing = try ProfileStore.decodeState(nil, at: now) {
+        } else {
+            XCTFail("Expected .missing state for nil data")
+        }
+    }
+    func testProfileRefreshPolicySchedulesAndAvoidsSpinLoop() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let peer = ContinuityProfile.Peer(address: "11:12:13:14:15:16", name: "Synthetic phone", deviceType: "phone")
+        func makeProfile(deltaSeconds: TimeInterval, borrowed: Bool = false) -> ContinuityProfile {
+            ContinuityProfile(
+                accountKey: Data(repeating: 3, count: 32),
+                localBluetoothAddress: "01:02:03:04:05:06",
+                peers: [peer],
+                expiresAt: nowMs + Int64(deltaSeconds * 1000),
+                borrowedIdentity: borrowed
+            )
+        }
+
+        // Disabled when signed out or blocked on master token expiry.
+        XCTAssertEqual(
+            ContinuityProfileRefreshPolicy.nextAction(for: makeProfile(deltaSeconds: -10), hasNativeSignIn: false, authBlocked: false, lastProactiveAttemptExpiresAt: nil, now: now),
+            .none
+        )
+        XCTAssertEqual(
+            ContinuityProfileRefreshPolicy.nextAction(for: makeProfile(deltaSeconds: -10), hasNativeSignIn: true, authBlocked: true, lastProactiveAttemptExpiresAt: nil, now: now),
+            .none
+        )
+        // Missing profile with native sign-in recovers immediately.
+        XCTAssertEqual(
+            ContinuityProfileRefreshPolicy.nextAction(for: nil, hasNativeSignIn: true, authBlocked: false, lastProactiveAttemptExpiresAt: nil, now: now),
+            .refreshNow
+        )
+        // Imported Windows profiles are never overwritten automatically.
+        XCTAssertEqual(
+            ContinuityProfileRefreshPolicy.nextAction(for: makeProfile(deltaSeconds: -10, borrowed: true), hasNativeSignIn: true, authBlocked: false, lastProactiveAttemptExpiresAt: nil, now: now),
+            .none
+        )
+        // Expired native profile refreshes immediately.
+        XCTAssertEqual(
+            ContinuityProfileRefreshPolicy.nextAction(for: makeProfile(deltaSeconds: 0), hasNativeSignIn: true, authBlocked: false, lastProactiveAttemptExpiresAt: nil, now: now),
+            .refreshNow
+        )
+        // Valid profile far from expiry schedules proactive refresh at lead time.
+        let far = makeProfile(deltaSeconds: 7200)
+        XCTAssertEqual(
+            ContinuityProfileRefreshPolicy.nextAction(for: far, hasNativeSignIn: true, authBlocked: false, lastProactiveAttemptExpiresAt: nil, now: now),
+            .schedule(after: 7200 - ContinuityProfileRefreshPolicy.proactiveLeadTime, proactive: true)
+        )
+        // Within lead time and not yet proactively attempted -> refreshes now.
+        let soon = makeProfile(deltaSeconds: 120)
+        XCTAssertEqual(
+            ContinuityProfileRefreshPolicy.nextAction(for: soon, hasNativeSignIn: true, authBlocked: false, lastProactiveAttemptExpiresAt: nil, now: now),
+            .refreshNow
+        )
+        // Already attempted proactive refresh for this exact key -> waits until post-expiry margin (no spin loop).
+        XCTAssertEqual(
+            ContinuityProfileRefreshPolicy.nextAction(for: soon, hasNativeSignIn: true, authBlocked: false, lastProactiveAttemptExpiresAt: soon.expiresAt, now: now),
+            .schedule(after: 120 + ContinuityProfileRefreshPolicy.postExpiryMargin, proactive: false)
+        )
+        // Bounded retry backoff schedule.
+        XCTAssertEqual(ContinuityProfileRefreshPolicy.retryDelay(forAttempt: 0), 5)
+        XCTAssertEqual(ContinuityProfileRefreshPolicy.retryDelay(forAttempt: 3), 60)
+        XCTAssertEqual(ContinuityProfileRefreshPolicy.retryDelay(forAttempt: 99), 300)
+        XCTAssertTrue(ContinuityAuthFailure.masterTokenExpired.localizedDescription.contains("Sign In Again"))
+    }
 }

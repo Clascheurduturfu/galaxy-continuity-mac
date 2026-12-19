@@ -103,6 +103,16 @@ struct SamsungHTTPError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+public enum ContinuityAuthFailure: LocalizedError, Equatable, Sendable {
+    case masterTokenExpired
+    public var errorDescription: String? {
+        switch self {
+        case .masterTokenExpired:
+            return "Samsung sign-in expired. Open Settings → Account and click Sign In Again."
+        }
+    }
+}
+
 public enum CallingTokenPolicy {
     public static func shouldInvalidateAndRetry(status: Int) -> Bool {
         status == 401 || status == 403
@@ -231,11 +241,17 @@ private final class AuthRedirectGuard: NSObject, URLSessionTaskDelegate {
         let verifier = ContinuityAuthCrypto.url64(try ContinuityAuthCrypto.random(32))
         var target = URLComponents(string: value.authServer + "/auth/oauth2/v2/authorize")!
         target.queryItems = ["response_type": "code", "serviceType": "M", "client_id": Self.continuityClient, "scope": "offline.access", "code_challenge": ContinuityAuthCrypto.challenge(verifier), "code_challenge_method": "S256", "childAccountSupported": "Y", "userauth_token": value.masterToken, "physical_address_text": value.deviceID, "login_id": value.loginID].sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
-        let authorization = try await request(target.url!)
+        let authorization: [String: Any]
+        do {
+            authorization = try await request(target.url!)
+        } catch let error as SamsungHTTPError where CallingTokenPolicy.shouldTreatAsMasterTokenExpired(status: error.status, path: error.path) {
+            throw ContinuityAuthFailure.masterTokenExpired
+        }
         guard let code = authorization["code"] as? String, !code.isEmpty else { throw ContinuityError.message("Samsung did not authorize Galaxy Connect for this Mac.") }
         if let data = authorization["auth_data"] as? [String: Any], let user = data["userId"] as? String, user != value.userID { throw ContinuityError.message("Samsung returned a different account during Continuity authorization.") }
         let token = try await request(URL(string: value.authServer + "/auth/oauth2/token")!, form: ["grant_type": "authorization_code", "code": code, "client_id": Self.continuityClient, "client_secret": "", "physical_address_text": value.deviceID, "code_verifier": verifier])
         value = try updateToken(token, original: value)
+        try Task.checkCancellation()
         try NativeAuthStore.save(value); return value
     }
     private func updateToken(_ token: [String: Any], original: NativeCredentials) throws -> NativeCredentials {
@@ -251,7 +267,9 @@ private final class AuthRedirectGuard: NSObject, URLSessionTaskDelegate {
         guard !original.refreshToken.isEmpty else { return try await authorizeService(original) }
         do {
             let token = try await request(URL(string: original.authServer + "/auth/oauth2/token")!, form: ["grant_type": "refresh_token", "refresh_token": original.refreshToken, "client_id": Self.continuityClient, "client_secret": "", "physical_address_text": original.deviceID])
-            let value = try updateToken(token, original: original); try NativeAuthStore.save(value); return value
+            let value = try updateToken(token, original: original)
+            try Task.checkCancellation()
+            try NativeAuthStore.save(value); return value
         } catch let error as SamsungHTTPError where [400, 401, 403].contains(error.status) { return try await authorizeService(original) }
     }
     private func identityHeaders(_ value: NativeCredentials) throws -> [String: String] {
@@ -270,6 +288,7 @@ private final class AuthRedirectGuard: NSObject, URLSessionTaskDelegate {
               let tokens = result["tokens"] as? [[String: Any]], let token = tokens.first(where: { $0["type"] as? String == "user" }),
               let access = token["accessToken"] as? String, !access.isEmpty else { throw ContinuityError.message("Samsung did not return the Continuity installation registration.") }
         value.registrationID = device; value.cloudAuthorization = access; value.cloudExpires = Self.expiry(token)
+        try Task.checkCancellation()
         try NativeAuthStore.save(value)
     }
 
@@ -282,7 +301,9 @@ private final class AuthRedirectGuard: NSObject, URLSessionTaskDelegate {
             do {
                 let token = try await request(URL(string: "https://play.samsungcloud.com/identity/v2/user/token/renew")!, json: ["previousToken": value.cloudAuthorization], headers: headers)
                 guard let access = token["accessToken"] as? String, !access.isEmpty else { throw ContinuityError.message("Samsung did not renew the Continuity cloud token.") }
-                value.cloudAuthorization = access; value.cloudExpires = Self.expiry(token); try NativeAuthStore.save(value)
+                value.cloudAuthorization = access; value.cloudExpires = Self.expiry(token)
+                try Task.checkCancellation()
+                try NativeAuthStore.save(value)
             } catch let error as SamsungHTTPError where [400, 401, 403].contains(error.status) {
                 value.registrationID = ""; value.cloudAuthorization = ""; value.cloudExpires = .distantPast
                 try await registerCloudCredentials(&value)
@@ -296,7 +317,7 @@ private final class AuthRedirectGuard: NSObject, URLSessionTaskDelegate {
         }
         return Date().addingTimeInterval((object["expiresIn"] as? NSNumber)?.doubleValue ?? 3600)
     }
-    private func enroll(_ original: NativeCredentials, status: (String) -> Void) async throws -> ContinuityProfile {
+    private func enroll(_ original: NativeCredentials, status: (String) -> Void, allowTokenRetry: Bool = true) async throws -> ContinuityProfile {
         status("Authorizing Samsung Continuity for this Mac…")
         var value = try await cloudCredentials(original)
         guard let address = IOBluetoothHostController.default()?.addressAsString() else { throw ContinuityError.message("Enable Bluetooth so this Mac can register its own device identity.") }
@@ -309,22 +330,40 @@ private final class AuthRedirectGuard: NSObject, URLSessionTaskDelegate {
             let response = try await request(url, headers: headers)
             let bundle = try JSONDecoder().decode(ContinuityCertificateBundle.self, from: JSONSerialization.data(withJSONObject: response))
             if let device = bundle.thisDevice, (try? ContinuityProfile.addressBytes(device.btAddress ?? "")) == bytes {
-                value.bluetoothAddress = local; try NativeAuthStore.save(value)
-                return try bundle.profile(expectedAddress: local)
+                let profile = try bundle.profile(expectedAddress: local)
+                value.bluetoothAddress = local
+                try Task.checkCancellation()
+                try NativeAuthStore.save(value)
+                return profile
             }
         } catch let error as SamsungHTTPError {
+            if allowTokenRetry && CallingTokenPolicy.shouldInvalidateAndRetry(status: error.status) {
+                value.accessExpires = .distantPast
+                value.cloudExpires = .distantPast
+                return try await enroll(value, status: status, allowTokenRetry: false)
+            }
             guard error.code == 40002001 else { throw error }
         }
         status("Enrolling a separate Mac Continuity identity…")
         if value.csr.isEmpty {
             let result = try ContinuityCSR.make(deviceID: value.registrationID)
             value.csr = result.request.base64EncodedString(); value.privateKeyData = result.privateKey
+            try Task.checkCancellation()
             try NativeAuthStore.save(value)
         }
-        let response = try await request(url, json: ["csr": value.csr, "device": ["deviceName": "Galaxy Continuity Lab for Mac", "deviceModel": "Mac", "modelCode": "Mac", "deviceType": "pc", "btAddress": local, "wifiAddress": "", "irk": Data(repeating: 0, count: 16).base64EncodedString()]], headers: headers)
+        let response: [String: Any]
+        do {
+            response = try await request(url, json: ["csr": value.csr, "device": ["deviceName": "Galaxy Continuity Lab for Mac", "deviceModel": "Mac", "modelCode": "Mac", "deviceType": "pc", "btAddress": local, "wifiAddress": "", "irk": Data(repeating: 0, count: 16).base64EncodedString()]], headers: headers)
+        } catch let error as SamsungHTTPError where allowTokenRetry && CallingTokenPolicy.shouldInvalidateAndRetry(status: error.status) {
+            value.accessExpires = .distantPast
+            value.cloudExpires = .distantPast
+            return try await enroll(value, status: status, allowTokenRetry: false)
+        }
         let bundle = try JSONDecoder().decode(ContinuityCertificateBundle.self, from: JSONSerialization.data(withJSONObject: response))
         let profile = try bundle.profile(expectedAddress: local)
-        value.bluetoothAddress = local; try NativeAuthStore.save(value); return profile
+        value.bluetoothAddress = local
+        try Task.checkCancellation()
+        try NativeAuthStore.save(value); return profile
     }
     public func signIn(status: (String) -> Void) async throws -> ContinuityProfile { try await enroll(accountSignIn(status: status), status: status) }
     public func refresh(status: (String) -> Void, renewTokens: Bool = false) async throws -> ContinuityProfile {
@@ -411,7 +450,7 @@ private final class AuthRedirectGuard: NSObject, URLSessionTaskDelegate {
             do {
                 authorization = try await request(target.url!)
             } catch let error as SamsungHTTPError where CallingTokenPolicy.shouldTreatAsMasterTokenExpired(status: error.status, path: error.path) {
-                throw ContinuityError.message("Samsung sign-in expired. Open Settings → Account and click Sign In with Samsung.")
+                throw ContinuityAuthFailure.masterTokenExpired
             }
             guard let code = authorization["code"] as? String, !code.isEmpty else { throw ContinuityError.message("Samsung Phone needs additional authorization; no calling device has been registered.") }
             let token = try await request(URL(string: account.authServer + "/auth/oauth2/token")!, form: ["grant_type": "authorization_code", "code": code, "client_id": appID, "client_secret": "", "physical_address_text": account.deviceID, "code_verifier": verifier])

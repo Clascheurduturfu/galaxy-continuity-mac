@@ -2,6 +2,12 @@ import Foundation
 import Security
 import CryptoKit
 
+public enum StoredProfileState {
+    case missing
+    case valid(ContinuityProfile)
+    case expired(ContinuityProfile)
+}
+
 public enum ProfileStore {
     private static let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "local.galaxy-continuity-lab.profile", kSecAttrAccount as String: "samsung-continuity"]
     public static func save(_ profile: ContinuityProfile) throws {
@@ -13,19 +19,42 @@ public enum ProfileStore {
             guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw ContinuityError.message("Could not store the profile in Keychain.") }
         } else if status != errSecSuccess { throw ContinuityError.message("Keychain update failed (\(status)).") }
     }
-    public static func load() throws -> ContinuityProfile {
-        if !ContinuityLoginStorage.usesKeychain {
-            guard let data = try CredentialFiles.load("connection.json") else { throw ContinuityError.message("Sign in with Samsung or import the existing Keychain login once.") }
-            let profile = try JSONDecoder().decode(ContinuityProfile.self, from: data); try profile.validate(); return profile
-        }
-        guard let profile = try loadKeychainIfPresent() else { throw ContinuityError.message("Sign in with Samsung first.") }; return profile
+    public static func decodeState(_ data: Data?, at now: Date = Date()) throws -> StoredProfileState {
+        guard let data else { return .missing }
+        let profile = try JSONDecoder().decode(ContinuityProfile.self, from: data)
+        try profile.validateStructure()
+        return profile.isExpired(at: now) ? .expired(profile) : .valid(profile)
     }
-    static func loadKeychainIfPresent() throws -> ContinuityProfile? {
+    public static func loadState(at now: Date = Date()) throws -> StoredProfileState {
+        let data: Data?
+        if !ContinuityLoginStorage.usesKeychain {
+            data = try CredentialFiles.load("connection.json")
+        } else {
+            data = try loadKeychainDataIfPresent()
+        }
+        return try decodeState(data, at: now)
+    }
+    public static func load() throws -> ContinuityProfile {
+        switch try loadState() {
+        case .valid(let profile):
+            return profile
+        case .expired(let profile):
+            try profile.validate()
+            return profile
+        case .missing:
+            throw ContinuityError.message(ContinuityLoginStorage.usesKeychain ? "Sign in with Samsung first." : "Sign in with Samsung or import the existing Keychain login once.")
+        }
+    }
+    private static func loadKeychainDataIfPresent() throws -> Data? {
         var read = query; read[kSecReturnData as String] = true; read[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(read as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data else { throw ContinuityError.message("Could not read the Continuity Keychain connection (\(status)).") }
+        return data
+    }
+    static func loadKeychainIfPresent() throws -> ContinuityProfile? {
+        guard let data = try loadKeychainDataIfPresent() else { return nil }
         let profile = try JSONDecoder().decode(ContinuityProfile.self, from: data); try profile.validate(); return profile
     }
     public static func decrypt(_ envelope: Data, code: String) throws -> ContinuityProfile {

@@ -37,7 +37,7 @@ import Foundation
     }
     private func reconcile() {
         retryTask?.cancel(); retryTask = nil
-        guard enabled, let profile else { removeAll(); return }
+        guard enabled, let profile, !profile.isExpired() else { removeAll(); return }
         let allowed = Set(profile.peers.filter { ["phone", "tablet", "tab"].contains($0.deviceType?.lowercased() ?? "") }.map { Self.key($0.address) }).subtracting(excluded)
         for address in Array(links.keys) where !allowed.contains(address) { remove(address) }
         var seen = Set<String>()

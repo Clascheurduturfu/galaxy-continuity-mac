@@ -46,11 +46,25 @@ public struct ContinuityProfile: Codable {
         self.accountFingerprint = accountFingerprint
         self.preferredPeerAddress = preferredPeerAddress
     }
-    public func validate() throws {
+    public static let invalidErrorMessage = "The continuity profile is invalid. Open Settings → Account and refresh or sign in again."
+    public static let expiryErrorMessageNative = "The continuity account key has expired. Open Settings → Account and click Refresh Mac Connection (or Sign In Again)."
+    public static let expiryErrorMessageImported = "The imported continuity profile has expired. Import a fresh connection file, or sign in with Samsung in Settings → Account."
+
+    public func isExpired(at now: Date = Date()) -> Bool {
+        expiresAt <= Int64(now.timeIntervalSince1970 * 1000)
+    }
+    public func validateStructure() throws {
         guard format == "galaxy-continuity-profile-v1", accountKey.count == 32,
-              try Self.addressBytes(localBluetoothAddress).count == 6, !peers.isEmpty,
-              expiresAt > Int64(Date().timeIntervalSince1970 * 1000) else { throw ContinuityError.message("The continuity profile is invalid or expired. Export a fresh profile from Galaxy Connect.") }
+              try Self.addressBytes(localBluetoothAddress).count == 6, !peers.isEmpty else {
+            throw ContinuityError.message(Self.invalidErrorMessage)
+        }
         for peer in peers { _ = try Self.addressBytes(peer.address) }
+    }
+    public func validate(at now: Date = Date()) throws {
+        try validateStructure()
+        guard !isExpired(at: now) else {
+            throw ContinuityError.message(borrowedIdentity ? Self.expiryErrorMessageImported : Self.expiryErrorMessageNative)
+        }
     }
     public static func addressBytes(_ text: String) throws -> Data {
         let compact = text.replacingOccurrences(of: ":", with: "").replacingOccurrences(of: "-", with: "")
@@ -58,6 +72,43 @@ public struct ContinuityProfile: Codable {
         var bytes = Data(); var index = compact.startIndex
         while index < compact.endIndex { let end = compact.index(index, offsetBy: 2); bytes.append(UInt8(compact[index..<end], radix: 16)!); index = end }
         return bytes
+    }
+}
+
+public enum ContinuityProfileRefreshAction: Equatable, Sendable {
+    case none
+    case refreshNow
+    case schedule(after: TimeInterval, proactive: Bool)
+}
+
+public enum ContinuityProfileRefreshPolicy {
+    public static let proactiveLeadTime: TimeInterval = 300
+    public static let postExpiryMargin: TimeInterval = 1.0
+    public static let retryBackoffSchedule: [TimeInterval] = [5, 15, 30, 60, 120, 300]
+
+    public static func nextAction(
+        for profile: ContinuityProfile?,
+        hasNativeSignIn: Bool,
+        authBlocked: Bool,
+        lastProactiveAttemptExpiresAt: Int64?,
+        now: Date = Date()
+    ) -> ContinuityProfileRefreshAction {
+        guard hasNativeSignIn, !authBlocked else { return .none }
+        guard let profile else { return .refreshNow }
+        guard !profile.borrowedIdentity else { return .none }
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        if profile.expiresAt <= nowMs { return .refreshNow }
+        let remaining = Double(profile.expiresAt - nowMs) / 1000.0
+        if lastProactiveAttemptExpiresAt != profile.expiresAt {
+            if remaining <= proactiveLeadTime { return .refreshNow }
+            return .schedule(after: max(1.0, remaining - proactiveLeadTime), proactive: true)
+        }
+        return .schedule(after: max(1.0, remaining + postExpiryMargin), proactive: false)
+    }
+
+    public static func retryDelay(forAttempt attempt: Int) -> TimeInterval {
+        let index = max(0, min(attempt, retryBackoffSchedule.count - 1))
+        return retryBackoffSchedule[index]
     }
 }
 

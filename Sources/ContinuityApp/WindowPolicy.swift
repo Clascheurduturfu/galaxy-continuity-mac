@@ -11,6 +11,7 @@ import ContinuityCore
     var displayedSection: SidebarSection = .home
     func takePendingSection() -> SidebarSection? { defer { pendingSection = nil }; return pendingSection }
     func attach(_ window: NSWindow) {
+        configureSidebarCollapseBehavior(in: window)
         let number = window.windowNumber
         guard !AppVersion.isRenderingDemo, observers[number] == nil else { return }
         window.identifier = NSUserInterfaceItemIdentifier("GalaxyContinuityMain")
@@ -34,6 +35,36 @@ import ContinuityCore
             window.deminiaturize(nil); window.makeKeyAndOrderFront(nil)
         } else { pendingSection = section; createWindow?() }
         NSApp.activate(ignoringOtherApps: true)
+    }
+    func configureSidebarCollapseBehavior(in window: NSWindow, startingFrom anchor: NSView? = nil) {
+        let splitView = anchor.flatMap(Self.enclosingSplitView(of:)) ?? window.contentView.flatMap(Self.descendantSplitView(in:))
+        guard let splitController = splitView?.delegate as? NSSplitViewController else { return }
+        for item in splitController.splitViewItems where item.behavior == .sidebar {
+            // macOS 26/27 defaults NavigationSplitView sidebars to `.default`, which
+            // temporarily bloats the detail container beyond window width during unfold
+            // (covering the sidebar and snapping back at completion). `.useConstraints`
+            // keeps the detail container pinned to the window width on every frame.
+            if item.collapseBehavior != .useConstraints {
+                item.collapseBehavior = .useConstraints
+            }
+        }
+    }
+
+    static func enclosingSplitView(of view: NSView) -> NSSplitView? {
+        var cursor: NSView? = view
+        while let current = cursor {
+            if let splitView = current as? NSSplitView { return splitView }
+            cursor = current.superview
+        }
+        return nil
+    }
+
+    static func descendantSplitView(in view: NSView) -> NSSplitView? {
+        if let splitView = view as? NSSplitView { return splitView }
+        for subview in view.subviews {
+            if let found = descendantSplitView(in: subview) { return found }
+        }
+        return nil
     }
 }
 
@@ -63,15 +94,30 @@ final class ContinuityAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+final class MainWindowAttachmentView: NSView {
+    var attachedWindowNumber: Int?
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window else { return }
+            self.configure(window)
+        }
+    }
+    func configure(_ window: NSWindow) {
+        AppWindowPolicy.shared.configureSidebarCollapseBehavior(in: window, startingFrom: self)
+        guard attachedWindowNumber != window.windowNumber else { return }
+        attachedWindowNumber = window.windowNumber
+        AppWindowPolicy.shared.attach(window)
+    }
+}
+
 struct MainWindowAttachment: NSViewRepresentable {
-    final class Coordinator { var attachedWindowNumber: Int? }
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> NSView { NSView() }
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            guard let window = nsView.window, context.coordinator.attachedWindowNumber != window.windowNumber else { return }
-            context.coordinator.attachedWindowNumber = window.windowNumber
-            AppWindowPolicy.shared.attach(window)
+    func makeNSView(context: Context) -> MainWindowAttachmentView { MainWindowAttachmentView() }
+    func updateNSView(_ nsView: MainWindowAttachmentView, context: Context) {
+        DispatchQueue.main.async { [weak nsView] in
+            guard let nsView, let window = nsView.window else { return }
+            nsView.configure(window)
         }
     }
 }

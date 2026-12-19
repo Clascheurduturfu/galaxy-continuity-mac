@@ -31,7 +31,7 @@ public struct ReleaseVersion: Comparable, Equatable, Sendable {
 }
 
 public struct GitHubRelease: Decodable, Sendable {
-    public static let repository = "Clascheurduturfu/galaxy-continuity-mac"
+    public static let repository = "barnabe-jouanard/galaxy-continuity-mac"
     public struct Asset: Decodable, Sendable {
         public let name: String
         public let url: URL

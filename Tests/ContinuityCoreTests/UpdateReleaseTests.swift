@@ -2,7 +2,7 @@ import XCTest
 @testable import ContinuityCore
 
 final class UpdateReleaseTests: XCTestCase {
-    func release(_ tag: String, branch: String, preview: Bool = true, url: String = "https://github.com/Clascheurduturfu/galaxy-continuity-mac/releases/tag/test") throws -> GitHubRelease {
+    func release(_ tag: String, branch: String, preview: Bool = true, url: String = "https://github.com/barnabe-jouanard/galaxy-continuity-mac/releases/tag/test") throws -> GitHubRelease {
         let data = try JSONSerialization.data(withJSONObject: ["tag_name":tag, "target_commitish":branch, "html_url":url,"draft":false,"prerelease":preview,"assets":[]])
         return try JSONDecoder().decode(GitHubRelease.self, from: data)
     }
@@ -21,10 +21,10 @@ final class UpdateReleaseTests: XCTestCase {
         XCTAssertNil(GitHubRelease.newest(values,channel:.preview,after:"1.0-beta.3"))
     }
     func testAssetMustHaveDigestAndExactRepositoryAPI() throws {
-        let object:[String:Any] = ["name":"GalaxyContinuityLab-1.0-beta.3-macOS-arm64.zip","url":"https://api.github.com/repos/Clascheurduturfu/galaxy-continuity-mac/releases/assets/123","size":100,"digest":"sha256:"+String(repeating:"a",count:64)]
+        let object:[String:Any] = ["name":"GalaxyContinuityLab-1.0-beta.3-macOS-arm64.zip","url":"https://api.github.com/repos/barnabe-jouanard/galaxy-continuity-mac/releases/assets/123","size":100,"digest":"sha256:"+String(repeating:"a",count:64)]
         let good = try JSONDecoder().decode(GitHubRelease.Asset.self,from:JSONSerialization.data(withJSONObject:object))
         XCTAssertTrue(good.trustedAPIURL); XCTAssertNotNil(good.sha256)
-        var bad = object;bad["url"]="https://example.com/repos/Clascheurduturfu/galaxy-continuity-mac/releases/assets/123";bad["digest"]="sha256:no"
+        var bad = object;bad["url"]="https://example.com/repos/barnabe-jouanard/galaxy-continuity-mac/releases/assets/123";bad["digest"]="sha256:no"
         let rejected = try JSONDecoder().decode(GitHubRelease.Asset.self,from:JSONSerialization.data(withJSONObject:bad))
         XCTAssertFalse(rejected.trustedAPIURL); XCTAssertNil(rejected.sha256)
     }

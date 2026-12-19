@@ -1,6 +1,6 @@
 # Galaxy Continuity for macOS
 
-[![Release: v1.1](https://img.shields.io/badge/release-v1.1-1472FF)](https://github.com/Clascheurduturfu/galaxy-continuity-mac/releases/latest)
+[![Release: v1.1](https://img.shields.io/badge/release-v1.1-1472FF)](https://github.com/barnabe-jouanard/galaxy-continuity-mac/releases/latest)
 [![Platform: macOS 13+](https://img.shields.io/badge/platform-macOS%2013%2B-000000?logo=apple)](Package.swift)
 [![Swift: 6.0+](https://img.shields.io/badge/swift-6.0%2B-F05138?logo=swift)](Package.swift)
 [![Tests: 134 Passing](https://img.shields.io/badge/tests-134%20passing-00C471)](docs/V1_1.md)
@@ -73,7 +73,7 @@ See [v1.1 release notes and validation](docs/V1_1.md), [v1.0 release notes](docs
 ### Build & Run
 ```bash
 # Clone the repository
-git clone https://github.com/Clascheurduturfu/galaxy-continuity-mac.git
+git clone https://github.com/barnabe-jouanard/galaxy-continuity-mac.git
 cd galaxy-continuity-mac
 
 # Bootstrap calling C libraries, run all 134 unit tests + hook tests, and build the signed release app

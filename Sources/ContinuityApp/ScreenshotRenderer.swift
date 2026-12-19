@@ -41,7 +41,7 @@ enum ScreenshotRenderer {
         model.lanPeers = ["Galaxy Book4 Edge"]
         model.nearbyPeers = registry.rows()
         model.status = "Authenticated and connected to Galaxy S26 Ultra over Bluetooth L2CAP."
-        model.receivedText = "https://github.com/Clascheurduturfu/galaxy-continuity-mac — Copied on Galaxy S26 Ultra and ready to paste on Mac (⌘V)."
+        model.receivedText = "https://github.com/barnabe-jouanard/galaxy-continuity-mac — Copied on Galaxy S26 Ultra and ready to paste on Mac (⌘V)."
         model.lastClipboardDirection = "From Galaxy S26 Ultra"
         model.lastClipboardDate = Date()
 
